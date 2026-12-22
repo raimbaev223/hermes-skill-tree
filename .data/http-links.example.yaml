@@ -1,0 +1,21 @@
+# HTTP-связи между сервисами (кросс-сервисные вызовы).
+# Статический анализ их не видит: вызовы идут через env-переменные и прокси.
+# Файл создаётся автоматически в .data/http-links.yaml; правки перестраивают граф.
+#
+# from / to — имена сервисов как в графе (каталоги верхнего уровня репозитория).
+# via — подпись на дуге и в карточке сервиса.
+#
+# links:
+#   - from: frontend
+#     to: api
+#     via: "HTTP /api/v1 · Vite proxy"
+#   - from: bot
+#     to: api
+#     via: "HTTP INTERNAL_API_BASE_URL"
+#   - from: bot
+#     to: agent
+#     via: "HTTP AGENT_BASE_URL"
+#   - from: agent
+#     to: api
+#     via: "HTTP API_BASE_URL"
+links: []
