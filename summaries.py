@@ -81,9 +81,25 @@ def _save(cache: dict) -> None:
     tmp.replace(CACHE_FILE)
 
 
-def cache_key(digest: str, provider: str | None, model: str | None) -> str:
+def cache_key(digest: str, provider: str | None, model: str | None, hint: str = "") -> str:
     raw = f"{digest}|{provider or ''}|{model or ''}"
+    if hint:
+        raw += "|hint:" + hint_tag(hint)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hint_tag(hint: str) -> str:
+    """Короткий отпечаток уточняющего промпта — часть ключа кэша."""
+    return hashlib.sha256(hint.encode("utf-8")).hexdigest()[:16]
+
+
+def with_hint(instructions: str, hint: str) -> str:
+    """Добавляет уточнение пользователя к системной инструкции (если оно задано)."""
+    if not hint:
+        return instructions
+    return (instructions
+            + "\n\nДополнительное уточнение от пользователя (учитывай при формулировке, "
+              "не выдумывай фактов):\n" + hint)
 
 
 # ---------------------------------------------------------------- digest
@@ -194,7 +210,7 @@ def children_map(graph: dict) -> dict[str, list]:
 
 async def describe_module(llm, node: dict, repo: Path, children_by_parent: dict,
                           provider: str | None = None,
-                          model: str | None = None) -> dict:
+                          model: str | None = None, hint: str = "") -> dict:
     """Structured-саммари модуля. Кэш по дайджесту; при попадании LLM не дёргается.
 
     Возвращает {"summary": str, "endpoints_explained": [...], "cached": bool}.
@@ -210,7 +226,7 @@ async def describe_module(llm, node: dict, repo: Path, children_by_parent: dict,
         except OSError:
             source_head = ""
     digest = module_digest(node, children_by_parent, source_head)
-    key = cache_key(digest, provider, model)
+    key = cache_key(digest, provider, model, hint)
     entry = cache["by_hash"].get(key)
     if entry:
         return {
@@ -220,7 +236,7 @@ async def describe_module(llm, node: dict, repo: Path, children_by_parent: dict,
         }
 
     result = await llm.acomplete_structured(
-        instructions=SYSTEM_PROMPT,
+        instructions=with_hint(SYSTEM_PROMPT, hint),
         input=[{"type": "text", "text": digest}],
         json_schema=SUMMARY_SCHEMA,
         schema_name="skill-tree.module_summary",

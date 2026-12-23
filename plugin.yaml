@@ -1,7 +1,7 @@
 name: skill-tree
 label: Project Tree
 kind: backend
-version: "0.2.0"
+version: "0.3.0"
 manifest_version: 2
 description: "Project tree: parses a repo (Python via ast, JS/TS via tree-sitter) into a nodes/edges graph of modules and functions for PoE-style passive-tree visualization."
 author: Erkin

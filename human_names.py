@@ -92,9 +92,25 @@ def _save(cache: dict) -> None:
     tmp.replace(CACHE_FILE)
 
 
-def cache_key(digest: str, provider: str | None, model: str | None) -> str:
+def cache_key(digest: str, provider: str | None, model: str | None, hint: str = "") -> str:
     raw = f"{digest}|{provider or ''}|{model or ''}"
+    if hint:
+        raw += "|hint:" + hint_tag(hint)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hint_tag(hint: str) -> str:
+    """Короткий отпечаток уточняющего промпта — часть ключа кэша."""
+    return hashlib.sha256(hint.encode("utf-8")).hexdigest()[:16]
+
+
+def with_hint(instructions: str, hint: str) -> str:
+    """Добавляет уточнение пользователя к системной инструкции (если оно задано)."""
+    if not hint:
+        return instructions
+    return (instructions
+            + "\n\nДополнительное уточнение от пользователя (учитывай при формулировке, "
+              "не выдумывай фактов):\n" + hint)
 
 
 # ---------------------------------------------------------------- role badge
@@ -295,7 +311,7 @@ def children_map(graph: dict) -> dict:
 
 async def generate_names(llm, graph: dict, provider: str | None = None,
                          model: str | None = None, batch: int = BATCH_SIZE,
-                         limit: int | None = None) -> dict:
+                         limit: int | None = None, hint: str = "") -> dict:
     """Догенерирует human_name для модулей без актуальной записи кэша.
 
     Батчами по `batch` модулей на один structured-запрос. При PluginLlmTrustError
@@ -313,7 +329,7 @@ async def generate_names(llm, graph: dict, provider: str | None = None,
         if node.get("kind") != "module":
             continue
         digest = module_digest(node, kids)
-        key = cache_key(digest, provider, model)
+        key = cache_key(digest, provider, model, hint)
         if key in by_hash:
             cached_count += 1
             if by_node.get(node["id"]) != key:
@@ -339,7 +355,7 @@ async def generate_names(llm, graph: dict, provider: str | None = None,
         user_msg = "Модули для переименования:\n\n" + "\n\n".join(lines)
         try:
             result = await llm.acomplete_structured(
-                instructions=SYSTEM_PROMPT,
+                instructions=with_hint(SYSTEM_PROMPT, hint),
                 input=[{"type": "text", "text": user_msg}],
                 json_schema=NAMES_SCHEMA,
                 schema_name="skill-tree.human_names",
@@ -384,7 +400,7 @@ async def generate_names(llm, graph: dict, provider: str | None = None,
 
 
 def missing_count(graph: dict, provider: str | None = None,
-                  model: str | None = None) -> int:
+                  model: str | None = None, hint: str = "") -> int:
     """Сколько модулей не имеют записи кэша для данного provider/model."""
     cache = _load()
     by_hash = cache["by_hash"]
@@ -393,7 +409,7 @@ def missing_count(graph: dict, provider: str | None = None,
     for node in graph.get("nodes", []):
         if node.get("kind") != "module":
             continue
-        if cache_key(module_digest(node, kids), provider, model) not in by_hash:
+        if cache_key(module_digest(node, kids), provider, model, hint) not in by_hash:
             n += 1
     return n
 

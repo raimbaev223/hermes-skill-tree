@@ -7,11 +7,15 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import importlib.util
+import json
+import os
 import sys
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query, WebSocket
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
+from fastapi.responses import Response
 
 
 _LOADED_MODULES: dict[str, tuple[tuple[int, int], object]] = {}
@@ -148,16 +152,92 @@ def models():
     return {"providers": providers, "current": current}
 
 
-@router.get("/graph")
-def graph(path: str = Query(..., description="Абсолютный путь к репозиторию"),
-          force: bool = Query(False, description="Принудительный перескан")):
+_GRAPH_BYTES: dict[tuple, bytes] = {}
+
+
+def _file_sig(path) -> str:
+    try:
+        st = os.stat(path)
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "-"
+
+
+def _json_response(request: Request, payload) -> Response:
+    """JSON-ответ со сжатием: граф на большом репо — десятки мегабайт.
+
+    Без gzip браузер получает 25 МБ и тратит ~4.5 с; со сжатием — 2.5 МБ и ~1 с.
+    Клиенты, не приславшие Accept-Encoding, получают обычный JSON.
+    """
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if "gzip" in (request.headers.get("accept-encoding") or "").lower():
+        body = gzip.compress(raw, 5)
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=raw, media_type="application/json")
+
+
+def _split_dirs(raw: str | None) -> list[str] | None:
+    """`?dirs=a,b/c` -> ['a', 'b/c']; пусто — весь репозиторий."""
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    return parts or None
+
+
+def _body_dirs(body: dict) -> list[str] | None:
+    raw = body.get("dirs")
+    if isinstance(raw, str):
+        return _split_dirs(raw)
+    if isinstance(raw, list):
+        parts = [str(p).strip() for p in raw if str(p).strip()]
+        return parts or None
+    return None
+
+
+def _body_hint(body: dict) -> str:
+    """Уточняющий промпт, который пользователь добавляет перед сборкой (до 2000 символов)."""
+    return str(body.get("hint") or "").strip()[:2000]
+
+
+@router.get("/dirs")
+def dirs_tree(path: str = Query(..., description="Абсолютный путь к репозиторию")):
+    """Каталоги репозитория для выбора сборки: число .py и js/ts-файлов в каждом."""
     store = _load_graph_store()
+    try:
+        return store.scan_dirs(Path(path))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/graph")
+def graph(request: Request,
+          path: str = Query(..., description="Абсолютный путь к репозиторию"),
+          force: bool = Query(False, description="Принудительный перескан"),
+          dirs: str | None = Query(None, description="Каталоги через запятую; пусто — весь репозиторий")):
+    store = _load_graph_store()
+    scope = _split_dirs(dirs)
+    sig = (
+        str(Path(path)), tuple(scope or ()), bool(force),
+        _file_sig(getattr(_load_descriptions(), "CACHE_FILE", "")),
+        _file_sig(getattr(_load_human_names(), "CACHE_FILE", "")),
+        _file_sig(getattr(_load_summaries(), "CACHE_FILE", "")),
+    )
+    if not force and "gzip" in (request.headers.get("accept-encoding") or "").lower():
+        cached = _GRAPH_BYTES.get(sig)
+        if cached is not None:
+            return Response(
+                content=cached, media_type="application/json",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
     try:
         data = store.get_graph(Path(path), force=force)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"scan failed: {exc}")
+    data = store.scope_graph(data, scope)
     # кэшированные LLM-слои — в узлы (описания функций t8, human_name, summary).
     # Все три — только из кэша: граф открывается мгновенно, генерация — отдельно.
     try:
@@ -170,7 +250,10 @@ def graph(path: str = Query(..., description="Абсолютный путь к �
     except Exception:  # noqa: BLE001
         pass
     try:
-        _load_summaries().attach(data, repo=Path(path))
+        # сверять саммари с файлами нужно только после реальной пересборки графа:
+        # иначе это чтение тысяч файлов на каждый запрос
+        rebuilt = (data.get("meta") or {}).get("cache") == "miss"
+        _load_summaries().attach(data, repo=Path(path) if rebuilt else None)
     except Exception:  # noqa: BLE001
         pass
     # meta.cache + размер — чтобы клиент видел стоимость ответа
@@ -178,7 +261,12 @@ def graph(path: str = Query(..., description="Абсолютный путь к �
         "nodes": len(data.get("nodes", [])),
         "edges": len(data.get("edges", [])),
     }
-    return data
+    resp = _json_response(request, data)
+    if resp.headers.get("content-encoding") == "gzip":
+        if len(_GRAPH_BYTES) > 6:
+            _GRAPH_BYTES.clear()
+        _GRAPH_BYTES[sig] = resp.body
+    return resp
 
 
 @router.get("/watch")
@@ -224,7 +312,7 @@ async def events(ws: WebSocket):
 
 
 @router.post("/names")
-async def names(body: dict):
+async def names(body: dict, request: Request):
     """Пакетная LLM-генерация human_name для модулей без актуального кэша.
 
     Тело: {"path": "<repo>", "limit"?: N, "provider"?: str, "model"?: str}
@@ -236,9 +324,10 @@ async def names(body: dict):
         raise HTTPException(status_code=400, detail="path required")
     store = _load_graph_store()
     try:
-        graph = store.get_graph(Path(path_str))
+        graph = store.scope_graph(store.get_graph(Path(path_str)), _body_dirs(body))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    hint = _body_hint(body)
     hn = _load_human_names()
     info = hn.attach(graph)  # подписи+бейджи из кэша (любая модель) — для ответа
 
@@ -254,7 +343,7 @@ async def names(body: dict):
         # generate_names сам фильтрует по ключу (digest+provider+model):
         # смена модели даёт новые записи, всё остальное — из кэша без LLM-вызовов.
         def factory(p, m):
-            return hn.generate_names(llm, graph, provider=p, model=m, limit=limit)
+            return hn.generate_names(llm, graph, provider=p, model=m, limit=limit, hint=hint)
         try:
             out, warning, eff_provider, eff_model = await _with_trust_fallback(
                 factory, provider, model)
@@ -263,7 +352,7 @@ async def names(body: dict):
             raise HTTPException(status_code=500, detail=f"names generation failed: {exc}")
         hn.attach(graph)  # обновить подписи из свежего кэша
     info = hn.attach(graph)
-    missing = hn.missing_count(graph, eff_provider, eff_model)
+    missing = hn.missing_count(graph, eff_provider, eff_model, hint)
     resp = {
         "names": hn.names_for(graph),
         "generated": generated,
@@ -274,7 +363,7 @@ async def names(body: dict):
     }
     if warning:
         resp["trust_warning"] = warning
-    return resp
+    return _json_response(request, resp)
 
 
 @router.post("/describe")
@@ -297,6 +386,7 @@ async def describe(body: dict):
         raise HTTPException(status_code=400, detail="path and module_id required")
     store = _load_graph_store()
     descriptions = _load_descriptions()
+    hint = _body_hint(body)
     try:
         graph = store.get_graph(Path(path_str))
     except FileNotFoundError as exc:
@@ -324,7 +414,7 @@ async def describe(body: dict):
 
         def factory(p, m):
             return summaries.describe_module(
-                llm, node, Path(path_str), kids, provider=p, model=m)
+                llm, node, Path(path_str), kids, provider=p, model=m, hint=hint)
         try:
             res, warning, eff_provider, eff_model = await _with_trust_fallback(
                 factory, provider, model)
@@ -371,6 +461,7 @@ async def generate_descriptions(body: dict):
         raise HTTPException(status_code=400, detail="path and module_id required")
     store = _load_graph_store()
     descriptions = _load_descriptions()
+    hint = _body_hint(body)
     try:
         graph = store.get_graph(Path(path_str))
     except FileNotFoundError as exc:
@@ -390,7 +481,7 @@ async def generate_descriptions(body: dict):
         def factory(p, m):
             return descriptions.describe_module(
                 Path(path_str), node.get("path", ""), service, dotted,
-                lang=lang, provider=p, model=m)
+                lang=lang, provider=p, model=m, hint=hint)
         res, warning, eff_provider, eff_model = await _with_trust_fallback(factory, provider, model)
     except HTTPException:
         raise

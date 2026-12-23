@@ -81,10 +81,26 @@ def _save(cache: dict) -> None:
     tmp.replace(CACHE_FILE)
 
 
-def src_key(source: str) -> str:
-    """Хэш нормализованного тела функции."""
+def src_key(source: str, hint: str = "") -> str:
+    """Хэш нормализованного тела функции (+ отпечаток уточнения, если оно задано)."""
     norm = re.sub(r"\s+", " ", (source or "").strip())
+    if hint:
+        norm += "|hint:" + hashlib.sha256(hint.encode("utf-8")).hexdigest()[:16]
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def hint_tag(hint: str) -> str:
+    """Короткий отпечаток уточняющего промпта — часть ключа кэша."""
+    return hashlib.sha256(hint.encode("utf-8")).hexdigest()[:16]
+
+
+def with_hint(instructions: str, hint: str) -> str:
+    """Добавляет уточнение пользователя к системной инструкции (если оно задано)."""
+    if not hint:
+        return instructions
+    return (instructions
+            + "\n\nДополнительное уточнение от пользователя (учитывай при формулировке, "
+              "не выдумывай фактов):\n" + hint)
 
 
 # ---------------------------------------------------------------- source extraction
@@ -200,13 +216,13 @@ def function_sources(repo: Path, rel_path: str):
 # ---------------------------------------------------------------- LLM describe
 
 async def _describe_one(llm, name: str, source: str, lang: str, sem: asyncio.Semaphore,
-                        provider: str | None = None, model: str | None = None) -> str | None:
+                        provider: str | None = None, model: str | None = None, hint: str = "") -> str | None:
     async with sem:
         snippet = source[:2500]
         try:
             result = await llm.acomplete(
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT.get(lang, SYSTEM_PROMPT["en"])},
+                    {"role": "system", "content": with_hint(SYSTEM_PROMPT.get(lang, SYSTEM_PROMPT["en"]), hint)},
                     {"role": "user", "content": f"Функция/метод `{name}`:\n\n```\n{snippet}\n```"},
                 ],
                 max_tokens=64,
@@ -243,7 +259,7 @@ def cached_for_module(repo: Path, rel_path: str, service: str, dotted: str) -> d
 
 async def describe_module(repo: Path, rel_path: str, service: str, dotted: str,
                           lang: str = DEFAULT_LANG, concurrency: int = 4,
-                          provider: str | None = None, model: str | None = None) -> dict[str, str]:
+                          provider: str | None = None, model: str | None = None, hint: str = "") -> dict[str, str]:
     """Описания для функций файла без docstring. Возвращает {func_id: text}.
 
     Кэш по хэшу тела: неизменённые функции не дёргают LLM повторно.
@@ -257,7 +273,7 @@ async def describe_module(repo: Path, rel_path: str, service: str, dotted: str,
         if has_doc or not source.strip():
             continue  # есть docstring — описание не нужно
         func_id = f"{service}:{dotted}.{qname}" if qname else f"{service}:{dotted}"
-        key = src_key(source)
+        key = src_key(source, hint)
         # уже в кэше?
         entry = cache["by_hash"].get(key)
         if entry:
@@ -273,8 +289,8 @@ async def describe_module(repo: Path, rel_path: str, service: str, dotted: str,
         coros = []
         meta = []
         for func_id, name, source in to_generate:
-            coros.append(_describe_one(llm, name, source, lang, sem, provider=provider, model=model))
-            meta.append((func_id, src_key(source)))
+            coros.append(_describe_one(llm, name, source, lang, sem, provider=provider, model=model, hint=hint))
+            meta.append((func_id, src_key(source, hint)))
         results = await asyncio.gather(*coros, return_exceptions=True)
         for res in results:
             if isinstance(res, PermissionError):
